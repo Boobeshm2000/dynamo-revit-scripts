@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "mode": "preview",
+  "project_key": "PROJECT_NAME",
+  "coordinate_system": "revit_internal_mm",
+  "placement_source": "csv",
+  "schedule_csv": "footing_schedule.csv",
+  "placements_csv": "footing_placements.csv",
+  "bottom_source": "offset",
+  "family_name": "YOUR_FOUNDATION_FAMILY",
+  "seed_type": "YOUR_SEED_TYPE",
+  "parameters": {
+    "length": "Length",
+    "breadth": "Width",
+    "depth": "Foundation Thickness"
+  },
+  "allow_vertical_updates": false
+}
