@@ -1,0 +1,28 @@
+{
+  "mode": "preview",
+  "project_key": "AUTO_BEAMS",
+  "coordinate_system": "revit_internal_mm",
+  "auto_prepare": true,
+  "placement_source": "cad_prepared",
+  "cad_export": "beam_cad.txt",
+  "schedule_csv": "beam_schedule.csv",
+  "placements_csv": "beam_placements_cad.csv",
+  "cad_units_to_mm": 1,
+  "minimum_beam_length_mm": 500,
+  "maximum_beam_width_mm": 2000,
+  "label_search_mm": 1100,
+  "width_tolerance_mm": 5,
+  "use_active_plan_level": true,
+  "require_active_crop": true,
+  "family_name": "Concrete-Rectangular Beam",
+  "seed_type": "300 x 600mm",
+  "parameters": {
+    "width": "b",
+    "depth": "h"
+  },
+  "dwg_name_contains": "",
+  "text_layers": [],
+  "edge_layers": [],
+  "cad_beam_edge_layer": "",
+  "beam_label_pattern": "^[A-Z]*B\\d+[A-Z]*$"
+}
