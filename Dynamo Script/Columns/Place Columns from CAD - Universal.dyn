@@ -1,0 +1,112 @@
+{
+  "Uuid": "83c2756c-2737-40c3-921e-f4dd1d772de1",
+  "IsCustomNode": false,
+  "Description": "",
+  "Name": "Place Columns from CAD - Universal",
+  "ElementResolver": {
+    "ResolutionMap": {}
+  },
+  "Inputs": [],
+  "Outputs": [],
+  "Nodes": [
+    {
+      "ConcreteType": "PythonNodeModels.PythonNode, PythonNodeModels",
+      "NodeType": "PythonScriptNode",
+      "Code": "\r\nimport math\r\nimport clr\r\nclr.AddReference('RevitAPI')\r\nclr.AddReference('RevitServices')\r\nclr.AddReference('System.Windows.Forms')\r\nfrom Autodesk.Revit import DB\r\nfrom Autodesk.Revit.DB.Structure import StructuralType\r\nfrom Autodesk.Revit.DB import BuiltInParameter\r\nfrom RevitServices.Persistence import DocumentManager\r\nfrom System.Windows.Forms import (Button, ComboBox, ComboBoxStyle, DialogResult,\r\n                                  Form, FormStartPosition, Label, MessageBox,\r\n                                  MessageBoxButtons, MessageBoxDefaultButton, MessageBoxIcon)\r\n\r\nTOLERANCE_MM = 1.0\r\n\r\ndef choose(title, prompt, items):\r\n    dialog = Form()\r\n    try:\r\n        dialog.Text = title\r\n        dialog.Width, dialog.Height = 560, 165\r\n        dialog.StartPosition = FormStartPosition.CenterScreen\r\n        label = Label()\r\n        label.Text = prompt\r\n        label.SetBounds(12, 10, 515, 24)\r\n        dropdown = ComboBox()\r\n        dropdown.DropDownStyle = ComboBoxStyle.DropDownList\r\n        dropdown.SetBounds(12, 38, 515, 28)\r\n        for caption, value in items:\r\n            dropdown.Items.Add(caption)\r\n        if len(items) == 1:\r\n            dropdown.SelectedIndex = 0\r\n        proceed = Button()\r\n        proceed.Text = 'Continue'\r\n        proceed.DialogResult = DialogResult.OK\r\n        proceed.SetBounds(340, 76, 90, 28)\r\n        cancel = Button()\r\n        cancel.Text = 'Cancel'\r\n        cancel.DialogResult = DialogResult.Cancel\r\n        cancel.SetBounds(438, 76, 90, 28)\r\n        for control in (label, dropdown, proceed, cancel):\r\n            dialog.Controls.Add(control)\r\n        dialog.CancelButton = cancel\r\n        if dialog.ShowDialog() != DialogResult.OK or dropdown.SelectedIndex < 0:\r\n            return None\r\n        return items[dropdown.SelectedIndex][1]\r\n    finally:\r\n        dialog.Dispose()\r\n\r\n\r\ndef cad_name(doc, item):\r\n    cad_type = doc.GetElement(item.GetTypeId())\r\n    if cad_type is not None:\r\n        parameter = cad_type.get_Parameter(BuiltInParameter.SYMBOL_NAME_PARAM)\r\n        name = parameter.AsString() if parameter is not None else None\r\n        if name:\r\n            return name\r\n    category = item.Category\r\n    return category.Name if category is not None else 'CAD link or import'\r\n\r\n\r\ndef collect_profiles(doc, geometry, layers):\r\n    for element in geometry:\r\n        if isinstance(element, DB.GeometryInstance):\r\n            collect_profiles(doc, element.GetInstanceGeometry(), layers)\r\n        elif isinstance(element, DB.PolyLine):\r\n            style = doc.GetElement(element.GraphicsStyleId)\r\n            if style is not None and style.GraphicsStyleCategory is not None:\r\n                layers.setdefault(style.GraphicsStyleCategory.Name, []).append(list(element.GetCoordinates()))\r\n\r\n\r\ndef rectangle(points, tolerance):\r\n    if len(points) == 5 and points[0].DistanceTo(points[-1]) <= tolerance:\r\n        points = points[:-1]\r\n    if len(points) != 4:\r\n        return None\r\n    a, b, c, d = points\r\n    u, v = b.Subtract(a), d.Subtract(a)\r\n    if min(u.GetLength(), v.GetLength()) <= tolerance or abs(u.Z) + abs(v.Z) > tolerance:\r\n        return None\r\n    if abs(u.Normalize().DotProduct(v.Normalize())) > 0.001 or a.Add(u).Add(v).DistanceTo(c) > tolerance:\r\n        return None\r\n    return a.Add(c).Multiply(0.5), u, v\r\n\r\n\r\ndef same_point(a, b, tolerance):\r\n    return math.hypot(a.X - b.X, a.Y - b.Y) <= tolerance\r\n\r\n\r\ndef in_crop(point, edges, tolerance):\r\n    signs = []\r\n    for line in edges:\r\n        start = line.GetEndPoint(0)\r\n        end = line.GetEndPoint(1)\r\n        dx, dy = end.X-start.X, end.Y-start.Y\r\n        distance = (dx*(point.Y-start.Y)-dy*(point.X-start.X))/math.hypot(dx, dy)\r\n        signs.append(distance)\r\n    return all(value >= -tolerance for value in signs) or all(value <= tolerance for value in signs)\r\n\r\n\r\ndef zoom_edges(corners, right, up):\r\n    origin, opposite = corners\r\n    diagonal = opposite.Subtract(origin)\r\n    along_right = right.Multiply(diagonal.DotProduct(right))\r\n    along_up = up.Multiply(diagonal.DotProduct(up))\r\n    if min(along_right.GetLength(), along_up.GetLength()) <= 1e-6:\r\n        raise ValueError('Zoom to the building plan in Revit and run again.')\r\n    corners = (origin, origin.Add(along_right), origin.Add(along_right).Add(along_up),\r\n               origin.Add(along_up))\r\n    return [DB.Line.CreateBound(a, b) for a, b in zip(corners, corners[1:] + corners[:1])]\r\n\r\n\r\ndef plan_boundary(doc, view):\r\n    if not view.CropBoxActive:\r\n        ui = DocumentManager.Instance.CurrentUIApplication.ActiveUIDocument\r\n        windows = [window for window in ui.GetOpenUIViews() if window.ViewId == view.Id]\r\n        if len(windows) != 1:\r\n            raise ValueError('Open the target plan in Revit and run again.')\r\n        question = ('Crop View is off. Use the current zoomed area of this plan?\\n\\n'\r\n                    'Continue only if the entire intended column area is visible and all CAD '\r\n                    'schedules and details are outside the view. Otherwise cancel and zoom in Revit.')\r\n        if MessageBox.Show(question, 'Confirm plan area', MessageBoxButtons.YesNo,\r\n                           MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes:\r\n            return None\r\n        return zoom_edges(list(windows[0].GetZoomCorners()), view.RightDirection, view.UpDirection), 'current plan zoom'\r\n    crop = view.GetCropRegionShapeManager().GetCropShape()\r\n    if len(crop) != 1:\r\n        raise ValueError('Use one rectangular plan crop region.')\r\n    edges = list(crop[0])\r\n    if len(edges) != 4 or any(not isinstance(edge, DB.Line) for edge in edges):\r\n        raise ValueError('Use one rectangular plan crop region.')\r\n    a, b = edges[0].Direction, edges[1].Direction\r\n    if abs(a.DotProduct(b)) > 0.001 or any(abs(edge.Direction.Z) > 0.001 for edge in edges):\r\n        raise ValueError('Use a rectangular crop in a horizontal plan view.')\r\n    return edges, 'active plan crop'\r\n\r\n\r\ndef dimension_parameters(symbol):\r\n    return symbol.LookupParameter('b'), symbol.LookupParameter('h')\r\n\r\n\r\ndef can_resize(symbol):\r\n    return all(p is not None and not p.IsReadOnly and p.StorageType == DB.StorageType.Double\r\n               for p in dimension_parameters(symbol))\r\n\r\n\r\ndef run():\r\n    doc = DocumentManager.Instance.CurrentDBDocument\r\n    if doc is None or doc.IsFamilyDocument or doc.IsReadOnly:\r\n        raise ValueError('Open an editable Revit project.')\r\n    view = doc.ActiveView\r\n    if not isinstance(view, DB.ViewPlan):\r\n        raise ValueError('Switch to a floor or structural plan in Revit, then run again.')\r\n\r\n    boundary = plan_boundary(doc, view)\r\n    if boundary is None:\r\n        return 'Canceled.'\r\n    edges, boundary_label = boundary\r\n    tol = TOLERANCE_MM / 304.8\r\n\r\n    sources = list(DB.FilteredElementCollector(doc, view.Id).OfClass(DB.ImportInstance))\r\n    if not sources:\r\n        raise ValueError('Make the CAD link or import visible in this cropped plan.')\r\n\r\n    source = choose('Choose CAD source', 'Select the CAD drawing to use.',\r\n                    [('{} [ID {}]'.format(cad_name(doc, item), item.Id), item) for item in sources])\r\n    if source is None:\r\n        return 'Canceled.'\r\n\r\n    options = DB.Options()\r\n    options.View = view\r\n    layers = {}\r\n    geometry = source.get_Geometry(options)\r\n    if geometry is not None:\r\n        collect_profiles(doc, geometry, layers)\r\n    if not layers:\r\n        raise ValueError('No CAD polylines were available in this view.')\r\n\r\n    layer = choose('Choose column layer', 'Select the CAD layer containing column footprints.',\r\n                   [('{} ({} polylines)'.format(name, len(layers[name])), name)\r\n                    for name in sorted(layers, key=lambda name: ('col' not in name.lower(), name.lower()))])\r\n    if layer is None:\r\n        return 'Canceled.'\r\n\r\n    profiles, invalid, outside, duplicates = [], 0, 0, 0\r\n    for outline in layers[layer]:\r\n        if not outline or not all(in_crop(p, edges, tol) for p in outline):\r\n            outside += 1\r\n            continue\r\n        result = rectangle(outline, tol)\r\n        if result is None:\r\n            invalid += 1\r\n        elif any(same_point(result[0], item[0], tol) for item in profiles):\r\n            duplicates += 1\r\n        else:\r\n            profiles.append(result)\r\n\r\n    if not profiles:\r\n        return 'No qualifying rectangular footprints inside the plan boundary. {} outlines outside, {} unsupported inside.'.format(outside, invalid)\r\n\r\n    levels = sorted(DB.FilteredElementCollector(doc).OfClass(DB.Level),\r\n                    key=lambda l: l.ProjectElevation)\r\n    base = choose('Base level', 'Select the base level for this batch.', [(l.Name, l) for l in levels])\r\n    if base is None:\r\n        return 'Canceled.'\r\n\r\n    above = [(l.Name, l) for l in levels if l.ProjectElevation > base.ProjectElevation + tol]\r\n    if not above:\r\n        raise ValueError('Create a level above the selected base level.')\r\n\r\n    top = choose('Top level', 'Select the top level for this batch.', above)\r\n    if top is None:\r\n        return 'Canceled.'\r\n\r\n    cat = DB.BuiltInCategory.OST_StructuralColumns\r\n    instances = DB.FilteredElementCollector(doc).OfCategory(cat).WhereElementIsNotElementType()\r\n    occupied = []\r\n    for instance in instances:\r\n        location = instance.Location\r\n        bounds = instance.get_BoundingBox(None)\r\n        if isinstance(location, DB.LocationPoint) and bounds is not None:\r\n            if min(bounds.Max.Z, top.ProjectElevation) - max(bounds.Min.Z, base.ProjectElevation) > tol:\r\n                occupied.append(location.Point)\r\n\r\n    pending = [entry for entry in profiles\r\n               if not any(same_point(entry[0], point, tol) for point in occupied)]\r\n    if not pending:\r\n        return 'All {} qualifying plan locations already have columns on this level range.'.format(len(profiles))\r\n\r\n    symbols = [s for s in DB.FilteredElementCollector(doc).OfClass(DB.FamilySymbol).OfCategory(cat)\r\n               if s.Family.FamilyPlacementType == DB.FamilyPlacementType.TwoLevelsBased and can_resize(s)]\r\n\r\n    families = {}\r\n    for symbol in symbols:\r\n        families.setdefault(symbol.FamilyName, symbol)\r\n    if not families:\r\n        raise ValueError('Load a rectangular structural column family with writable b and h type dimensions.')\r\n\r\n    seed = choose('Choose column family',\r\n                  'Select a rectangular family with b along local X and h along local Y.',\r\n                  sorted(families.items(), key=lambda pair: pair[0].lower()))\r\n    if seed is None:\r\n        return 'Canceled.'\r\n\r\n    summary = ('Project: {}\\nView: {}\\nLayer: {}\\nLevels: {} to {}\\nFamily: {}\\n'\r\n               'New columns: {}\\nExisting locations skipped: {}\\n'\r\n               'Duplicate footprints skipped: {}\\nBoundary: {}\\nOutside boundary: {}\\nUnsupported outlines inside boundary: {}').format(\r\n                   doc.Title, view.Name, layer, base.Name, top.Name, seed.FamilyName, len(pending),\r\n                   len(profiles)-len(pending), duplicates, boundary_label, outside, invalid)\r\n\r\n    if MessageBox.Show(summary + '\\n\\nPlace these columns?', 'Preview plan columns',\r\n                       MessageBoxButtons.YesNo, MessageBoxIcon.Question,\r\n                       MessageBoxDefaultButton.Button2) != DialogResult.Yes:\r\n        return 'Canceled. No columns created.'\r\n\r\n    types = {s.get_Parameter(BuiltInParameter.SYMBOL_NAME_PARAM).AsString(): s\r\n             for s in symbols if s.Family.Id == seed.Family.Id}\r\n\r\n    create = doc.Create.NewFamilyInstance.__overloads__[DB.XYZ, DB.FamilySymbol, DB.Level, StructuralType]\r\n    tx = DB.Transaction(doc, 'Place structural columns from CAD plan')\r\n    tx.Start()\r\n\r\n    try:\r\n        for point, u, v in pending:\r\n            width, depth = (round(axis.GetLength() * 304.8, 2) for axis in (u, v))\r\n\r\n            # CAD removed from generated column type name\r\n            name = '{:.2f} x {:.2f} mm'.format(width, depth)\r\n\r\n            symbol = types.get(name)\r\n            if symbol is None:\r\n                symbol = seed.Duplicate(name)\r\n                b, h = dimension_parameters(symbol)\r\n                b.Set(width / 304.8)\r\n                h.Set(depth / 304.8)\r\n                types[name] = symbol\r\n            elif any(abs(p.AsDouble() - value / 304.8) > tol\r\n                     for p, value in zip(dimension_parameters(symbol), (width, depth))):\r\n                raise ValueError('Existing column type dimensions conflict with ' + name)\r\n\r\n            if not symbol.IsActive:\r\n                symbol.Activate()\r\n                doc.Regenerate()\r\n\r\n            center = DB.XYZ(point.X, point.Y, base.ProjectElevation)\r\n            instance = create(center, symbol, base, StructuralType.Column)\r\n            instance.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_PARAM).Set(top.Id)\r\n\r\n            for offset in (BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM,\r\n                           BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM):\r\n                instance.get_Parameter(offset).Set(0.0)\r\n\r\n            axis = DB.Line.CreateBound(center, center.Add(DB.XYZ.BasisZ))\r\n            angle = math.atan2(u.Y, u.X)\r\n            if abs(angle) > 1e-9:\r\n                DB.ElementTransformUtils.RotateElement(doc, instance.Id, axis, angle)\r\n\r\n        if tx.Commit() != DB.TransactionStatus.Committed:\r\n            raise RuntimeError('Revit did not commit the column transaction.')\r\n\r\n    except:\r\n        if tx.GetStatus() == DB.TransactionStatus.Started:\r\n            tx.RollBack()\r\n        raise\r\n\r\n    return 'Created {} native structural columns.\\n'.format(len(pending)) + summary\r\n\r\n\r\nOUT = run()\r\n",
+      "Engine": "CPython3",
+      "EngineName": "CPython3",
+      "VariableInputPorts": true,
+      "Id": "bd9df9683404440b84a2c6129cae2a54",
+      "Inputs": [
+        {
+          "Id": "4a4b7b313c0c458c8bbb4269d013f724",
+          "Name": "IN[0]",
+          "Description": "Input #0",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Outputs": [
+        {
+          "Id": "665d9daeafa646b0a346ba1ab3c80232",
+          "Name": "OUT",
+          "Description": "Result of the python script",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Replication": "Disabled",
+      "Description": "Runs an embedded Python script."
+    }
+  ],
+  "Connectors": [],
+  "Dependencies": [],
+  "NodeLibraryDependencies": [],
+  "Thumbnail": "",
+  "GraphDocumentationURL": null,
+  "ExtensionWorkspaceData": [
+    {
+      "ExtensionGuid": "28992e1d-abb9-417f-8b1b-05e053bee670",
+      "Name": "Properties",
+      "Version": "2.17",
+      "Data": {}
+    },
+    {
+      "ExtensionGuid": "DFBD9CC0-DB40-457A-939E-8C8555555A9D",
+      "Name": "Generative Design",
+      "Version": "4.0",
+      "Data": {}
+    }
+  ],
+  "Author": "",
+  "Linting": {
+    "activeLinter": "None",
+    "activeLinterId": "7b75fb44-43fd-4631-a878-29f4d5d8399a",
+    "warningCount": 0,
+    "errorCount": 0
+  },
+  "Bindings": [],
+  "View": {
+    "Dynamo": {
+      "ScaleFactor": 1.0,
+      "HasRunWithoutCrash": true,
+      "IsVisibleInDynamoLibrary": true,
+      "Version": "2.17.0.3472",
+      "RunType": "Manual",
+      "RunPeriod": "1000"
+    },
+    "Camera": {
+      "Name": "_Background Preview",
+      "EyeX": -17.0,
+      "EyeY": 24.0,
+      "EyeZ": 50.0,
+      "LookX": 12.0,
+      "LookY": -13.0,
+      "LookZ": -58.0,
+      "UpX": 0.0,
+      "UpY": 1.0,
+      "UpZ": 0.0
+    },
+    "ConnectorPins": [],
+    "NodeViews": [
+      {
+        "Name": "Python Script",
+        "ShowGeometry": true,
+        "Id": "bd9df9683404440b84a2c6129cae2a54",
+        "IsSetAsInput": false,
+        "IsSetAsOutput": false,
+        "Excluded": false,
+        "X": 766.0,
+        "Y": 395.0
+      }
+    ],
+    "Annotations": [],
+    "X": 0.0,
+    "Y": 0.0,
+    "Zoom": 1.0
+  }
+}
