@@ -1,0 +1,112 @@
+{
+  "Uuid": "87c78e8a-0fce-4ef3-8252-b10c8c9abb60",
+  "IsCustomNode": false,
+  "Description": "",
+  "Name": "grids creater",
+  "ElementResolver": {
+    "ResolutionMap": {}
+  },
+  "Inputs": [],
+  "Outputs": [],
+  "Nodes": [
+    {
+      "ConcreteType": "PythonNodeModels.PythonNode, PythonNodeModels",
+      "NodeType": "PythonScriptNode",
+      "Code": "# Configurable dimensions in millimeters, regardless of Revit display units.\r\nMERGE_TOLERANCE_MM = 1.0\r\nMIN_GRID_LENGTH_MM = 0.0\r\n# Use the longest source segment as the axis; never average adjacent axes.\r\nMAX_ANGLE_DEGREES = 0.01\r\n\r\nimport math\r\n\r\nimport clr\r\nclr.AddReference('RevitAPI')\r\nclr.AddReference('RevitAPIUI')\r\nclr.AddReference('RevitServices')\r\nclr.AddReference('System.Windows.Forms')\r\nfrom Autodesk.Revit.DB import (BuiltInParameter, FilteredElementCollector, GeometryInstance, Grid,\r\n                               ImportInstance, Line, PolyLine, Options, Transaction,\r\n                               TransactionStatus, XYZ)\r\nfrom RevitServices.Persistence import DocumentManager\r\nfrom System.Windows.Forms import (Button, ComboBox, ComboBoxStyle, DialogResult,\r\n                                  Form, FormStartPosition, Label, MessageBox,\r\n                                  MessageBoxButtons, MessageBoxDefaultButton, MessageBoxIcon)\r\n\r\ndef choose(title, prompt, items):\r\n    dialog = Form()\r\n    try:\r\n        dialog.Text = title\r\n        dialog.Width, dialog.Height = 560, 165\r\n        dialog.StartPosition = FormStartPosition.CenterScreen\r\n        label = Label()\r\n        label.Text = prompt\r\n        label.SetBounds(12, 10, 515, 24)\r\n        dropdown = ComboBox()\r\n        dropdown.DropDownStyle = ComboBoxStyle.DropDownList\r\n        dropdown.SetBounds(12, 38, 515, 28)\r\n        for caption, value in items:\r\n            dropdown.Items.Add(caption)\r\n        if len(items) == 1:\r\n            dropdown.SelectedIndex = 0\r\n        proceed = Button()\r\n        proceed.Text = 'Continue'\r\n        proceed.DialogResult = DialogResult.OK\r\n        proceed.SetBounds(340, 76, 90, 28)\r\n        cancel = Button()\r\n        cancel.Text = 'Cancel'\r\n        cancel.DialogResult = DialogResult.Cancel\r\n        cancel.SetBounds(438, 76, 90, 28)\r\n        for control in (label, dropdown, proceed, cancel):\r\n            dialog.Controls.Add(control)\r\n        dialog.CancelButton = cancel\r\n        if dialog.ShowDialog() != DialogResult.OK or dropdown.SelectedIndex < 0:\r\n            return None\r\n        return items[dropdown.SelectedIndex][1]\r\n    finally:\r\n        dialog.Dispose()\r\n\r\n\r\ndef collect_lines(doc, geometry, layers):\r\n    for item in geometry:\r\n        if isinstance(item, GeometryInstance):\r\n            collect_lines(doc, item.GetInstanceGeometry(), layers)\r\n            continue\r\n        if isinstance(item, Line) and item.IsBound:\r\n            vertices = [item.GetEndPoint(0), item.GetEndPoint(1)]\r\n        elif isinstance(item, PolyLine):\r\n            vertices = list(item.GetCoordinates())\r\n        else:\r\n            continue\r\n        style = doc.GetElement(item.GraphicsStyleId)\r\n        if style is None or style.GraphicsStyleCategory is None:\r\n            continue\r\n        layer = style.GraphicsStyleCategory.Name\r\n        for a, b in zip(vertices, vertices[1:]):\r\n            p, q = (a.X, a.Y), (b.X, b.Y)\r\n            if abs(a.Z - b.Z) <= MERGE_TOLERANCE_MM / 304.8 and length((p, q)) > doc.Application.ShortCurveTolerance:\r\n                layers.setdefault(layer, []).append((p, q))\r\n\r\ndef length(pair):\r\n    a, b = pair\r\n    return math.hypot(b[0] - a[0], b[1] - a[1])\r\n\r\ndef dot(a, b):\r\n    return a[0]*b[0] + a[1]*b[1]\r\n\r\ndef sub(a, b):\r\n    return a[0]-b[0], a[1]-b[1]\r\n\r\ndef unit(pair):\r\n    a, b = pair\r\n    size = length(pair)\r\n    return (b[0]-a[0])/size, (b[1]-a[1])/size\r\n\r\ndef same_axis(pair, reference, tolerance, sine_limit):\r\n    direction = unit(reference)\r\n    other = unit(pair)\r\n    normal = (-direction[1], direction[0])\r\n    return abs(dot(other, normal)) <= sine_limit and all(\r\n        abs(dot(sub(point, reference[0]), normal)) <= tolerance for point in pair)\r\n\r\ndef merge_axes(segments, tolerance, sine_limit):\r\n    groups = []\r\n    for pair in sorted((tuple(sorted(s)) for s in segments),\r\n                       key=lambda s: (-length(s), s)):\r\n        match = next((group for group in groups\r\n                      if same_axis(pair, group[0], tolerance, sine_limit)), None)\r\n        if match is None:\r\n            groups.append([pair])\r\n        else:\r\n            match.append(pair)\r\n    for group in groups:\r\n        origin = group[0][0]\r\n        direction = unit(group[0])\r\n        positions = [dot(sub(p, origin), direction) for a,b in group for p in (a,b)]\r\n        lo, hi = min(positions), max(positions)\r\n        yield tuple((origin[0]+t*direction[0], origin[1]+t*direction[1]) for t in (lo, hi))\r\n\r\ndef letters(index):\r\n    label = ''\r\n    while index:\r\n        index, remainder = divmod(index-1, 26)\r\n        label = chr(65+remainder) + label\r\n    return label\r\n\r\ndef ordered_axes(axes, transform, sine_limit):\r\n    x = transform.BasisX\r\n    y = transform.BasisY\r\n    cad_x, cad_y = (x.X,x.Y), (y.X,y.Y)\r\n    norm_x, norm_y = math.hypot(*cad_x), math.hypot(*cad_y)\r\n    cad_x = (cad_x[0]/norm_x,cad_x[1]/norm_x) if norm_x else (1,0)\r\n    cad_y = (cad_y[0]/norm_y,cad_y[1]/norm_y) if norm_y else (0,1)\r\n    vertical, horizontal, angled = [], [], []\r\n    for pair in axes:\r\n        d = unit(pair)\r\n        cross_x = abs(d[0]*cad_x[1]-d[1]*cad_x[0])\r\n        cross_y = abs(d[0]*cad_y[1]-d[1]*cad_y[0])\r\n        if cross_y <= sine_limit:\r\n            vertical.append(pair)\r\n        elif cross_x <= sine_limit:\r\n            horizontal.append(pair)\r\n        else:\r\n            angled.append(pair)\r\n    for group, coordinate, naming in (\r\n        (vertical, cad_x, str), (horizontal, cad_y, letters),\r\n        (angled, cad_x, lambda n: 'G-{:03d}'.format(n))\r\n    ):\r\n        for pair in sorted(group, key=lambda p: (dot(p[0], coordinate), p)):\r\n            yield pair, naming\r\n\r\ndef cad_name(doc, item):\r\n    cad_type = doc.GetElement(item.GetTypeId())\r\n    if cad_type is not None:\r\n        parameter = cad_type.get_Parameter(BuiltInParameter.SYMBOL_NAME_PARAM)\r\n        name = parameter.AsString() if parameter is not None else None\r\n        if name:\r\n            return name\r\n    category = item.Category\r\n    return category.Name if category is not None else 'CAD link or import'\r\n\r\ndef run():\r\n    if not (math.isfinite(MERGE_TOLERANCE_MM) and MERGE_TOLERANCE_MM > 0\r\n            and math.isfinite(MIN_GRID_LENGTH_MM) and MIN_GRID_LENGTH_MM >= 0\r\n            and 0 < MAX_ANGLE_DEGREES < 1):\r\n        raise ValueError('Check the merge tolerance, minimum length and angle settings.')\r\n    manager = DocumentManager.Instance\r\n    doc = manager.CurrentDBDocument\r\n    if doc is None or doc.IsReadOnly or doc.IsFamilyDocument:\r\n        raise ValueError('Open an editable Revit project.')\r\n    cad = list(FilteredElementCollector(doc, doc.ActiveView.Id).OfClass(ImportInstance))\r\n    items = []\r\n    for item in cad:\r\n        items.append(('{} [ID {}]'.format(cad_name(doc, item), item.Id), item))\r\n    if not items:\r\n        raise ValueError('Open a plan view with a CAD link or import visible.')\r\n    item = choose('Choose CAD source', 'Select the CAD link or import in the active view.', items)\r\n    if item is None:\r\n        return 'Canceled.'\r\n    options = Options()\r\n    options.View = doc.ActiveView\r\n    geometry = item.get_Geometry(options)\r\n    layers = {}\r\n    if geometry is not None:\r\n        collect_lines(doc, geometry, layers)\r\n    if not layers:\r\n        raise ValueError('No usable straight CAD segments found in the active view.')\r\n    layer = choose('Choose grid layer', 'Select the layer containing the grid axes.',\r\n                   [('{} ({} segments)'.format(k,len(layers[k])), k)\r\n                    for k in sorted(layers, key=lambda k: ('grid' not in k.lower(), k.lower()))])\r\n    if layer is None:\r\n        return 'Canceled.'\r\n\r\n    tol = MERGE_TOLERANCE_MM / 304.8\r\n    sine_limit = math.sin(math.radians(MAX_ANGLE_DEGREES))\r\n    merged = list(merge_axes(layers[layer], tol, sine_limit))\r\n    print_min = MIN_GRID_LENGTH_MM / 304.8\r\n    axes = [p for p in merged if length(p) >= print_min]\r\n    existing = list(FilteredElementCollector(doc).OfClass(Grid))\r\n    reserved = {grid.Name.lower() for grid in existing}\r\n    existing_axes = []\r\n    for grid in existing:\r\n        curve = grid.Curve\r\n        if isinstance(curve, Line):\r\n            a, b = curve.GetEndPoint(0), curve.GetEndPoint(1)\r\n            existing_axes.append(((a.X,a.Y),(b.X,b.Y)))\r\n    proposed, skipped = [], 0\r\n    for pair, naming in ordered_axes(axes, item.GetTotalTransform(), sine_limit):\r\n        if any(same_axis(pair, previous, tol, sine_limit) for previous in existing_axes):\r\n            skipped += 1\r\n            continue\r\n        index = 1\r\n        name = naming(index)\r\n        while name.lower() in reserved:\r\n            index += 1\r\n            name = naming(index)\r\n        reserved.add(name.lower())\r\n        a, b = pair\r\n        proposed.append((name, Line.CreateBound(XYZ(a[0],a[1],0), XYZ(b[0],b[1],0))))\r\n\r\n    summary = ('Project: {}\\nLayer: {}\\nNew grids: {}\\nExisting axes skipped: {}\\n'\r\n               'Segments merged: {}\\nAxes below minimum length: {}').format(\r\n                   doc.Title, layer, len(proposed), skipped, len(layers[layer])-len(merged),\r\n                   len(merged)-len(axes))\r\n    if not proposed:\r\n        return summary\r\n    message = summary + '\\n\\nNames are generated by axis order. Create these grids?'\r\n    if MessageBox.Show(message, 'Preview CAD grids', MessageBoxButtons.YesNo,\r\n                       MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes:\r\n        return 'Canceled. No grids created.'\r\n    tx = Transaction(doc, 'Create grids from CAD axes')\r\n    tx.Start()\r\n    try:\r\n        for name, axis in proposed:\r\n            Grid.Create(doc, axis).Name = name\r\n        if tx.Commit() != TransactionStatus.Committed:\r\n            raise RuntimeError('Revit did not commit the grid transaction.')\r\n    except:\r\n        if tx.GetStatus() == TransactionStatus.Started:\r\n            tx.RollBack()\r\n        raise\r\n    return summary\r\n\r\nOUT = run()\r\n",
+      "Engine": "CPython3",
+      "EngineName": "CPython3",
+      "VariableInputPorts": true,
+      "Id": "975ab957761841bbaf798e707527eac0",
+      "Inputs": [
+        {
+          "Id": "133f4ff0539c40868b5c53d21526fbcd",
+          "Name": "IN[0]",
+          "Description": "Input #0",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Outputs": [
+        {
+          "Id": "7e67ff543bf54f6d9c10b3af5f267e53",
+          "Name": "OUT",
+          "Description": "Result of the python script",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Replication": "Disabled",
+      "Description": "Runs an embedded Python script."
+    }
+  ],
+  "Connectors": [],
+  "Dependencies": [],
+  "NodeLibraryDependencies": [],
+  "Thumbnail": "",
+  "GraphDocumentationURL": null,
+  "ExtensionWorkspaceData": [
+    {
+      "ExtensionGuid": "28992e1d-abb9-417f-8b1b-05e053bee670",
+      "Name": "Properties",
+      "Version": "2.17",
+      "Data": {}
+    },
+    {
+      "ExtensionGuid": "DFBD9CC0-DB40-457A-939E-8C8555555A9D",
+      "Name": "Generative Design",
+      "Version": "4.0",
+      "Data": {}
+    }
+  ],
+  "Author": "",
+  "Linting": {
+    "activeLinter": "None",
+    "activeLinterId": "7b75fb44-43fd-4631-a878-29f4d5d8399a",
+    "warningCount": 0,
+    "errorCount": 0
+  },
+  "Bindings": [],
+  "View": {
+    "Dynamo": {
+      "ScaleFactor": 1.0,
+      "HasRunWithoutCrash": true,
+      "IsVisibleInDynamoLibrary": true,
+      "Version": "2.17.0.3472",
+      "RunType": "Manual",
+      "RunPeriod": "1000"
+    },
+    "Camera": {
+      "Name": "_Background Preview",
+      "EyeX": -17.0,
+      "EyeY": 24.0,
+      "EyeZ": 50.0,
+      "LookX": 12.0,
+      "LookY": -13.0,
+      "LookZ": -58.0,
+      "UpX": 0.0,
+      "UpY": 1.0,
+      "UpZ": 0.0
+    },
+    "ConnectorPins": [],
+    "NodeViews": [
+      {
+        "Name": "Python Script",
+        "ShowGeometry": true,
+        "Id": "975ab957761841bbaf798e707527eac0",
+        "IsSetAsInput": false,
+        "IsSetAsOutput": false,
+        "Excluded": false,
+        "X": 501.0,
+        "Y": 497.0
+      }
+    ],
+    "Annotations": [],
+    "X": -152.29595988497738,
+    "Y": -167.9479100852277,
+    "Zoom": 1.2484436539722306
+  }
+}

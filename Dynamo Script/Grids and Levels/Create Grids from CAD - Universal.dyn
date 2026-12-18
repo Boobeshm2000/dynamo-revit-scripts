@@ -1,0 +1,123 @@
+{
+  "Uuid": "bf26751e087f4fb1a99da1a1f68ae3f2",
+  "IsCustomNode": false,
+  "Description": "Create numbered and lettered grids from the grid layer of any CAD link.",
+  "Name": "Create Grids from CAD - Universal",
+  "ElementResolver": {
+    "ResolutionMap": {}
+  },
+  "Inputs": [],
+  "Outputs": [],
+  "Nodes": [
+    {
+      "ConcreteType": "Dynamo.Graph.Nodes.CodeBlockNodeModel, DynamoCore",
+      "NodeType": "CodeBlockNode",
+      "Code": "\"grid\";",
+      "Id": "c926088d758f4807a67eb07732496b76",
+      "Inputs": [],
+      "Outputs": [
+        {
+          "Id": "b5d82259ebc54aec984334625cf2d150",
+          "Name": "",
+          "Description": "Value of expression at line 1",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Replication": "Disabled",
+      "Description": "Layer name filter (IN[0])"
+    },
+    {
+      "ConcreteType": "PythonNodeModels.PythonNode, PythonNodeModels",
+      "NodeType": "PythonScriptNode",
+      "Code": "# Create Grids from CAD - Universal\n# Dynamo Python Script node (CPython3 or IronPython2). Every input is optional.\n#\n#   IN[0]  CAD layer filter (text or list)   default \"grid\"  -> layers whose name contains it\n#   IN[1]  merge tolerance in mm             default 300     -> lines closer than this become one grid\n#   IN[2]  minimum length ratio              default 0.4     -> keep lines at least this share of the longest grid line\n#   IN[3]  create (True / False)             default True    -> False = preview only\n#   IN[4]  skip the letters I and O          default True\n#\n# Works with any layer name, any building rotation and any number of grids. It finds the\n# direction families of the lines on the layer, merges duplicates, and creates numbered grids\n# (1, 2, 3 ... left to right) for the line family nearest to vertical and lettered grids\n# (A, B, C ... bottom to top) for the others. Grids that already exist at the same place are\n# skipped, so it is safe to run again.\n\nimport math\nimport clr\nclr.AddReference('RevitAPI')\nclr.AddReference('RevitAPIUI')\nclr.AddReference('RevitServices')\nfrom Autodesk.Revit import DB\nfrom RevitServices.Persistence import DocumentManager\nfrom RevitServices.Transactions import TransactionManager\n\ndoc = DocumentManager.Instance.CurrentDBDocument\nuidoc = DocumentManager.Instance.CurrentUIApplication.ActiveUIDocument\n\n\ndef arg(i, default):\n    try:\n        v = IN[i]\n    except Exception:\n        return default\n    return default if v is None else v\n\n\nMM = 304.8\nlayer_filter = arg(0, \"grid\")\nif not isinstance(layer_filter, (list, tuple)):\n    layer_filter = [layer_filter]\nlayer_filter = [str(s).lower() for s in layer_filter if str(s).strip()] or [\"grid\"]\ntol = float(arg(1, 300.0)) / MM\nmin_ratio = float(arg(2, 0.4))\ncreate = bool(arg(3, True))\nskip_io = bool(arg(4, True))\n\n# ---------------------------------------------------------------- CAD sources\nsources = []\ntry:\n    for eid in uidoc.Selection.GetElementIds():\n        e = doc.GetElement(eid)\n        if isinstance(e, DB.ImportInstance):\n            sources.append(e)\nexcept Exception:\n    pass\nif not sources:\n    sources = list(DB.FilteredElementCollector(doc).OfClass(DB.ImportInstance))\nif not sources:\n    raise Exception(\"No CAD link or import found in this project.\")\n\n\ndef layer_of(g):\n    sid = g.GraphicsStyleId\n    if sid != DB.ElementId.InvalidElementId:\n        gs = doc.GetElement(sid)\n        if gs is not None and gs.GraphicsStyleCategory is not None:\n            return gs.GraphicsStyleCategory.Name\n    return \"?\"\n\n\nsegs = []\nlayer_counts = {}\n\n\ndef walk(geo):\n    for g in geo:\n        tn = g.GetType().Name\n        if tn == \"GeometryInstance\":\n            walk(g.GetInstanceGeometry())\n        elif tn in (\"Line\", \"PolyLine\"):\n            lay = layer_of(g)\n            layer_counts[lay] = layer_counts.get(lay, 0) + 1\n            if not any(f in lay.lower() for f in layer_filter):\n                continue\n            if tn == \"Line\":\n                a, b = g.GetEndPoint(0), g.GetEndPoint(1)\n                segs.append((lay, a.X, a.Y, b.X, b.Y))\n            else:\n                pts = list(g.GetCoordinates())\n                for k in range(len(pts) - 1):\n                    segs.append((lay, pts[k].X, pts[k].Y, pts[k + 1].X, pts[k + 1].Y))\n\n\nfor s in sources:\n    walk(s.get_Geometry(DB.Options()))\n\nsummary = []\nif not segs:\n    top = sorted(layer_counts.items(), key=lambda kv: -kv[1])[:15]\n    summary.append(\"No lines found on layers matching %s.\" % layer_filter)\n    summary.append(\"CAD layers (name: line count): \" + \", \".join(\"%s: %d\" % kv for kv in top))\n    OUT = \"\\n\".join(summary)\nelse:\n    # ------------------------------------------------------------ direction families\n    def ang(x0, y0, x1, y1):\n        return math.degrees(math.atan2(y1 - y0, x1 - x0)) % 180.0\n\n    ordered = sorted([s for s in segs if math.hypot(s[3] - s[1], s[4] - s[2]) > 1e-6],\n                     key=lambda s: ang(s[1], s[2], s[3], s[4]))\n    fams = []\n    for s in ordered:\n        a = ang(s[1], s[2], s[3], s[4])\n        if fams and abs(a - fams[-1][-1][0]) <= 0.5:\n            fams[-1].append((a, s))\n        else:\n            fams.append([(a, s)])\n    if len(fams) > 1 and fams[0][0][0] < 0.5 and fams[-1][-1][0] > 179.5:\n        fams[0] = fams.pop() + fams[0]\n\n    famdata = []\n    for fam in fams:\n        wsum = 0.0\n        asum = 0.0\n        for a, s in fam:\n            L = math.hypot(s[3] - s[1], s[4] - s[2])\n            asum += (a - 180.0 if a > 179.0 else a) * L\n            wsum += L\n        am = (asum / wsum) % 180.0\n        r = math.radians(am)\n        u = (math.cos(r), math.sin(r))\n        n = (-math.sin(r), math.cos(r))\n        items = []\n        for a, s in fam:\n            s0 = s[1] * u[0] + s[2] * u[1]\n            s1 = s[3] * u[0] + s[4] * u[1]\n            d = ((s[1] + s[3]) / 2.0) * n[0] + ((s[2] + s[4]) / 2.0) * n[1]\n            items.append((d, min(s0, s1), max(s0, s1)))\n        items.sort(key=lambda t: t[0])\n        groups = []\n        for it in items:\n            if groups and abs(it[0] - groups[-1][-1][0]) <= tol:\n                groups[-1].append(it)\n            else:\n                groups.append([it])\n        lines = []\n        for g in groups:\n            lines.append((sum(t[0] for t in g) / len(g), min(t[1] for t in g), max(t[2] for t in g)))\n        famdata.append({\"angle\": am, \"u\": u, \"n\": n, \"lines\": lines})\n\n    longest = max([hi - lo for f in famdata for d, lo, hi in f[\"lines\"]] or [0.0])\n    min_len = longest * min_ratio\n    for f in famdata:\n        f[\"lines\"] = [l for l in f[\"lines\"] if l[2] - l[1] >= min_len]\n    famdata = [f for f in famdata if f[\"lines\"]]\n    famdata.sort(key=lambda f: -len(f[\"lines\"]))\n\n    # numbered family = the one nearest to vertical among the two biggest families\n    main = famdata[:2]\n    num_fam = min(main, key=lambda f: abs(f[\"angle\"] - 90.0)) if main else None\n    alpha_fam = None\n    for f in main:\n        if f is not num_fam:\n            alpha_fam = f\n    others = [f for f in famdata if f is not num_fam and f is not alpha_fam]\n\n    def endpoints(f, line):\n        d, lo, hi = line\n        p0 = (d * f[\"n\"][0] + lo * f[\"u\"][0], d * f[\"n\"][1] + lo * f[\"u\"][1])\n        p1 = (d * f[\"n\"][0] + hi * f[\"u\"][0], d * f[\"n\"][1] + hi * f[\"u\"][1])\n        return p0, p1\n\n    def mid(f, line):\n        p0, p1 = endpoints(f, line)\n        return ((p0[0] + p1[0]) / 2.0, (p0[1] + p1[1]) / 2.0)\n\n    plan = []   # (kind, family index, endpoints)\n    if num_fam is not None:\n        for line in sorted(num_fam[\"lines\"], key=lambda l: mid(num_fam, l)[0]):\n            p0, p1 = endpoints(num_fam, line)\n            if p0[1] > p1[1]:\n                p0, p1 = p1, p0\n            plan.append((\"num\", 0, p0, p1))\n    if alpha_fam is not None:\n        for line in sorted(alpha_fam[\"lines\"], key=lambda l: mid(alpha_fam, l)[1]):\n            p0, p1 = endpoints(alpha_fam, line)\n            if p0[0] > p1[0]:\n                p0, p1 = p1, p0\n            plan.append((\"alpha\", 0, p0, p1))\n    for k, f in enumerate(others):\n        for line in sorted(f[\"lines\"], key=lambda l: mid(f, l)[0]):\n            p0, p1 = endpoints(f, line)\n            plan.append((\"other\", k + 1, p0, p1))\n\n    # ------------------------------------------------------------ skip grids that already exist\n    existing_names = set()\n    existing_lines = []\n    for g in DB.FilteredElementCollector(doc).OfClass(DB.Grid):\n        existing_names.add(g.Name)\n        c = g.Curve\n        if c.GetType().Name == \"Line\":\n            a, b = c.GetEndPoint(0), c.GetEndPoint(1)\n            existing_lines.append((a.X, a.Y, b.X, b.Y))\n\n    def exists_near(p0, p1):\n        a = ang(p0[0], p0[1], p1[0], p1[1])\n        mx, my = (p0[0] + p1[0]) / 2.0, (p0[1] + p1[1]) / 2.0\n        for x0, y0, x1, y1 in existing_lines:\n            b = ang(x0, y0, x1, y1)\n            da = abs(a - b)\n            if min(da, 180.0 - da) > 0.5:\n                continue\n            L = math.hypot(x1 - x0, y1 - y0)\n            if L < 1e-9:\n                continue\n            perp = abs((mx - x0) * (y1 - y0) - (my - y0) * (x1 - x0)) / L\n            if perp <= tol * 0.5:\n                return True\n        return False\n\n    alphabet = \"ABCDEFGHJKLMNPQRSTUVWXYZ\" if skip_io else \"ABCDEFGHIJKLMNOPQRSTUVWXYZ\"\n\n    def alpha_name(i):\n        s, i = \"\", i + 1\n        while i > 0:\n            i, r = divmod(i - 1, len(alphabet))\n            s = alphabet[r] + s\n        return s\n\n    used = set(existing_names)\n    counters = {\"num\": 1, \"alpha\": 0}\n\n    def next_name(kind, fam_index):\n        while True:\n            if kind == \"num\":\n                nm = str(counters[\"num\"])\n            elif kind == \"alpha\":\n                nm = alpha_name(counters[\"alpha\"])\n            else:\n                key = \"other%d\" % fam_index\n                counters.setdefault(key, 1)\n                nm = \"S%d-%d\" % (fam_index, counters[key])\n            if kind in (\"num\", \"alpha\"):\n                counters[kind] += 1\n            else:\n                counters[\"other%d\" % fam_index] += 1\n            if nm not in used:\n                used.add(nm)\n                return nm\n\n    todo = []\n    skipped = 0\n    for kind, fi, p0, p1 in plan:\n        if exists_near(p0, p1):\n            skipped += 1\n        else:\n            todo.append((kind, fi, p0, p1))\n\n    summary.append(\"CAD sources: %d | layers used: %s\" % (len(sources), sorted(set(s[0] for s in segs))))\n    summary.append(\"Direction families (angle x lines): \" + \", \".join(\"%.1f deg x %d\" % (f[\"angle\"], len(f[\"lines\"])) for f in famdata))\n    summary.append(\"Longest grid line %.1f ft; kept lines of at least %.1f ft\" % (longest, min_len))\n    summary.append(\"Grid lines found: %d | already in the model: %d | to create: %d\" % (len(plan), skipped, len(todo)))\n\n    if create and todo:\n        names = []\n        TransactionManager.Instance.EnsureInTransaction(doc)\n        try:\n            for kind, fi, p0, p1 in todo:\n                g = DB.Grid.Create(doc, DB.Line.CreateBound(DB.XYZ(p0[0], p0[1], 0), DB.XYZ(p1[0], p1[1], 0)))\n                nm = next_name(kind, fi)\n                g.Name = nm\n                names.append(nm)\n        finally:\n            TransactionManager.Instance.TransactionTaskDone()\n        summary.append(\"CREATED %d grids: %s\" % (len(names), \", \".join(names)))\n    elif not create:\n        summary.append(\"Preview only (IN[3] = False): nothing was created.\")\n    OUT = \"\\n\".join(summary)\n",
+      "Engine": "CPython3",
+      "VariableInputPorts": true,
+      "Id": "5745660a153f472a967271e0a5726f56",
+      "Inputs": [
+        {
+          "Id": "7c248c68aed74c12b452448b63173e74",
+          "Name": "IN[0]",
+          "Description": "Input #0",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Outputs": [
+        {
+          "Id": "3889399e45c642bbbd32a59114d99ff1",
+          "Name": "OUT",
+          "Description": "Result of the python script",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Replication": "Disabled",
+      "Description": "Create numbered and lettered grids from the grid layer of any CAD link."
+    }
+  ],
+  "Connectors": [
+    {
+      "Start": "b5d82259ebc54aec984334625cf2d150",
+      "End": "7c248c68aed74c12b452448b63173e74",
+      "Id": "ce9dc714bb8c467ba3e007f2f1026b13",
+      "IsHidden": "False"
+    }
+  ],
+  "Dependencies": [],
+  "NodeLibraryDependencies": [],
+  "View": {
+    "Dynamo": {
+      "ScaleFactor": 1.0,
+      "HasRunWithoutCrash": false,
+      "IsVisibleInDynamoLibrary": true,
+      "Version": "2.12.0",
+      "RunType": "Manual",
+      "RunPeriod": "1000"
+    },
+    "Camera": {
+      "Name": "_Background Preview",
+      "EyeX": -17.0,
+      "EyeY": 24.0,
+      "EyeZ": 50.0,
+      "LookX": 12.0,
+      "LookY": -13.0,
+      "LookZ": -58.0,
+      "UpX": 0.0,
+      "UpY": 1.0,
+      "UpZ": 0.0
+    },
+    "NodeViews": [
+      {
+        "Id": "c926088d758f4807a67eb07732496b76",
+        "Name": "Code Block",
+        "IsSetAsInput": false,
+        "IsSetAsOutput": false,
+        "Excluded": false,
+        "ShowGeometry": true,
+        "X": 60.0,
+        "Y": 240.0
+      },
+      {
+        "Id": "5745660a153f472a967271e0a5726f56",
+        "Name": "Python Script",
+        "IsSetAsInput": false,
+        "IsSetAsOutput": false,
+        "Excluded": false,
+        "ShowGeometry": true,
+        "X": 380.0,
+        "Y": 240.0
+      }
+    ],
+    "Annotations": [],
+    "X": 0.0,
+    "Y": 0.0,
+    "Zoom": 1.0
+  }
+}
